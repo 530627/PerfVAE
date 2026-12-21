@@ -1,355 +1,240 @@
-# PerfVAE ASCM
+# PerfVAE for Genomic Prediction
 
-PyTorch implementation of a variational model for phenotype prediction from SNP genotypes, with optional sample-dependent chunk weighting and learnable chunk positional embeddings.
+PerfVAE combines a chunk-based Performer encoder, a parallel linear shortcut, and a variational latent representation for phenotype prediction from SNP genotypes. A Performer decoder reconstructs the genotype input during training. The `adaptive_pos` variant adds sample-dependent chunk weighting and learnable chunk positional embeddings.
 
-The main training and evaluation workflow is implemented in [`PerfVAE.py`](PerfVAE.py). Experiment settings are controlled by the `CONFIG` dictionary near the top of that file.
+This repository contains dataset-specific training scripts, nested cross-validation benchmarks, multi-environment Wheat599 experiments, and supplementary analyses. The scripts cover Wheat2000, Wheat599, Rice, and Maize1404, with different entry points and experimental settings for each workflow.
 
-By default, the script runs **Wheat2000 / `tkw`**, compares **four model variants** at chunk size **256**, and performs **10-fold cross-validation with 150 training epochs per fold**. This produces 40 fold-level training runs. Each run is evaluated using its final-epoch model.
+## Repository contents
 
-Unless stated otherwise, the model, configuration, preprocessing, and output descriptions below refer to `PerfVAE.py`. The five additional scripts have separate workflows, described under [Additional scripts](#additional-scripts).
+### Model and benchmark scripts
 
-## Repository layout
-
-| Path | Purpose |
+| File | Purpose |
 | --- | --- |
-| `PerfVAE.py` | Model definitions, dataset readers, preprocessing, training, evaluation, and result export |
-| `PerfVAE_Rice_AllTraits_C256_adaptive_pos_metrics.py` | Rice seven-trait prediction with the LD-filtered genotype input, `adaptive_pos`, and additional prediction metrics |
-| `prepare_maize80k.py` | Maize PLINK quality control, LD pruning, and physical-position selection of 80,000 SNPs |
-| `perfVAE_maize80k.py` | Trait-wise maize prediction on the prepared 80,000-SNP panel; requires `perfVAE0530.py` |
-| `PerfVAE_Wheat2000__Additive_Epistatic_EffectRecovery.py` | Controlled additive/epistatic phenotype simulation and effect-recovery experiments on Wheat2000 genotypes |
-| `PerfVAE_Wheat2000_Epistatic_HardNeg_PostHoc.py` | Post-hoc interaction specificity analysis using saved effect-recovery models and hard negative controls |
-| `data/` | Local input directory, located beside the script by default |
-| `ASCM_results_Fixed150_NoEarlyStop/` | Default output directory, generated during execution |
+| [PerfVAE.py](PerfVAE.py) | Model definitions and a standalone, fixed-epoch cross-validation runner. The current variant registry contains `adaptive_pos`. |
+| [PerfVAE_mainfest.py](PerfVAE_mainfest.py) | Wheat2000 shared-manifest creation and PerfVAE nested-CV tuning and evaluation. The filename is retained as supplied. |
+| [Performer.py](Performer.py) | Wheat2000 Performer benchmark using the shared manifest. |
+| [DNNGP.py](DNNGP.py) | Wheat2000 DNNGP benchmark using the shared manifest. |
+| [DeepGS.py](DeepGS.py) | Wheat2000 DeepGS benchmark using the shared manifest. |
+| [Cropformer.py](Cropformer.py) | Wheat2000 Cropformer benchmark using the shared manifest. |
+| [Python_rrBLUP.py](Python_rrBLUP.py) | Wheat2000 Python Ridge benchmark with 20 regularization candidates. The legacy filename refers to rrBLUP; the estimator is implemented in Python/scikit-learn. |
+| [SVR.py](SVR.py) | Wheat2000 LinearSVR benchmark with six candidates. |
+| [XGBoost.py](XGBoost.py) | Maize1404 XGBoost benchmark requiring a compatible Maize1404 shared manifest. |
+| [P0_protocol.md](P0_protocol.md) | Hyperparameter search spaces and the broader experimental protocol. |
 
-Dataset files are supplied locally by the user. The script does not download data.
+### Dataset-specific and supplementary scripts
 
-## Model
+| File | Purpose |
+| --- | --- |
+| [PerfVAE_Rice_AllTraits_C256_adaptive_pos_metrics.py](PerfVAE_Rice_AllTraits_C256_adaptive_pos_metrics.py) | Seven Rice traits, fixed chunk size 256, out-of-fold predictions, and additional prediction metrics. |
+| [prepare_maize80k.py](prepare_maize80k.py) | PLINK quality control, LD pruning, and deterministic physical-position sampling of 80,000 maize markers. |
+| [perfVAE_maize80k.py](perfVAE_maize80k.py) | Maize80K training driver requiring the original companion `perfVAE` model module; see configuration notes below. |
+| [Attention_Comparison_Maize80K_KNPR_KWPE.py](Attention_Comparison_Maize80K_KNPR_KWPE.py) | Performer versus exact softmax attention for the `KNPR` and `KWPE` traits. |
+| [PerfVAE_Wheat2000__Additive_Epistatic_EffectRecovery.py](PerfVAE_Wheat2000__Additive_Epistatic_EffectRecovery.py) | Simulated additive and epistatic effect-recovery experiments using Wheat2000 genotypes. |
+| [PerfVAE_Wheat2000_Epistatic_HardNeg_PostHoc.py](PerfVAE_Wheat2000_Epistatic_HardNeg_PostHoc.py) | Post-hoc interaction-specificity analysis using saved effect-recovery artifacts and checkpoints. |
+| [PerfVAE_Plot_ChunkSize_ABCD_Pearson_and_Time.py](PerfVAE_Plot_ChunkSize_ABCD_Pearson_and_Time.py) | Chunk-size sensitivity figures from an existing results CSV. |
+| [t-sen.py](t-sen.py) | Exploratory t-SNE visualization with a separate training implementation and local input paths. |
 
-`EnhancedGeneticModel` combines two genotype feature branches:
+### Wheat599 multi-environment experiments
 
-1. **Chunked Performer branch.** The SNP vector is zero-padded when necessary, reshaped into fixed-length chunks, and normalized with `LayerNorm`. Optional chunk weighting and positional embeddings are applied before a two-layer, four-head Performer. Mean and max pooling are concatenated and projected to a feature vector.
-2. **Linear shortcut branch.** A multilayer network maps the full SNP vector through widths `4096 → 1024 → 256 → 64`, with batch normalization, GELU activations, and dropout as defined in the code.
+Scripts in [CV2_LOEO/](CV2_LOEO/) evaluate complementary sources of predictive information:
 
-The branch features are concatenated to estimate the latent mean and log variance. Training uses reparameterized latent samples; evaluation uses the latent mean. A prediction head estimates the phenotype, while a Performer-based decoder reconstructs the SNP input.
-
-### Model variants
-
-The variants change the encoder's chunk weighting and positional embeddings. The shortcut, latent heads, phenotype predictor, and decoder remain part of every variant.
-
-| `Variant` | Sample-dependent chunk weights | Learnable chunk positional embeddings |
+| Scheme | Inputs | Prediction setting |
 | --- | --- | --- |
-| `original` | Disabled | Disabled |
-| `adaptive` | Enabled | Disabled |
-| `positional` | Disabled | Enabled |
-| `adaptive_pos` | Enabled | Enabled |
+| A | Genotypes | CV2 uses environment-specific output heads. LOEO trains a shared scalar head on source environments and predicts the held-out environment from genotypes. |
+| B | Genotypes and visible phenotype context | Masked phenotype-context prediction. In LOEO, observed source-environment phenotypes of test genotypes are available as inference-time context. |
+| C | Visible phenotype context | Ridge regression on context values and availability indicators; SNP values are not predictor features. The loader still reads the genotype file for sample alignment. |
 
-For adaptive variants, a shared scoring network assigns weights independently for each sample:
-
-$$
-w_i = N\,\operatorname{softmax}_i(s/\tau),
-$$
-
-where $N$ is the number of chunks and $\tau$ is `weight_temperature`. Weights therefore sum to $N$ and have mean 1 across chunks. The scoring network's final layer is initialized to zero, giving uniform initial weights. Positional embeddings are also initialized to zero.
-
-Chunk boundaries and lengths are fixed by input column order and `chunk_size`. Adaptive weighting learns chunk weights, rather than chunk boundaries. Positional embeddings represent chunk indices, rather than physical genomic coordinates.
-
-### Training objective
-
-The effective objective in `GeneticAwareLoss` is:
-
-$$
-\mathcal{L} =
-1.5\,\operatorname{MSE}(\hat{y},y)
-+\operatorname{MSE}(\hat{x},x)
-+0.01\,\mathcal{L}_{\mathrm{KL}},
-$$
-
-with
-
-$$
-\mathcal{L}_{\mathrm{KL}} =-\frac{1}{2B}\sum_{b=1}^{B}\sum_{j=1}^{L}
-\left(1+\log\sigma_{bj}^{2}-\mu_{bj}^{2}-\sigma_{bj}^{2}\right).
-$$
-
-Here, $x$ and $y$ are the fold-preprocessed genotype and phenotype inputs, $B$ is the batch size, and $L$ is the latent dimension. Both MSE terms use PyTorch's mean reduction.
-
-An auxiliary classifier is defined in the decoder, but the training loop does not pass auxiliary targets and its loss coefficient is zero.
-
-## Dependencies
-
-The script imports the following third-party packages:
-
-```bash
-pip install torch numpy pandas scikit-learn performer-pytorch tqdm
-```
-
-For figure generation:
-
-```bash
-pip install matplotlib
-```
-
-For Maize1404 PLINK input:
-
-```bash
-pip install pandas-plink
-```
-
-The additional Rice and maize training scripts also require SciPy (`pip install scipy`). `prepare_maize80k.py` requires Python 3.9+ and the external **PLINK 1.9** executable, available as `plink` on `PATH` or supplied through `--plink`.
-
-For the default CUDA configuration, the PyTorch installation must support the available GPU. Package versions are not pinned in the script. If Matplotlib is unavailable, the plotting functions skip figures and retain CSV outputs.
-
-## Input data
-
-Place prepared data under `data/` beside `PerfVAE.py`, or change `CONFIG["data_dir"]`. The script searches recursively, so dataset subfolders are supported. Filename matching is case-insensitive; duplicate matching filenames raise an error.
-
-The table below lists the filenames and trait keys implemented in this version of the code. Dataset names and filenames do not enforce a fixed sample count; the loaded and aligned data determine the actual sample count and SNP dimension.
-
-| Dataset | Genotype input | Phenotype input | Supported trait keys |
-| --- | --- | --- | --- |
-| `Wheat2000` | `2000gene.pkl` | See mapping below | `tkw`, `testw`, `length`, `width`, `hard`, `Prot` |
-| `Rice` | `rice_geno2.txt` | `rice299_{trait}.csv` | `YLD`, `PH`, `TILLER`, `FL`, `LDG`, `MAT`, `Kg_ha` |
-| `Maize1404` | `cubic_1404_hmp2plink_maf0.02.bed`, with matching `.bim` and `.fam` files | `trait.txt` | `PH`, `DTA`, `KNPE`, `KWPE` |
-| `Wheat599` | `vmgp_wheat599_X.pkl.csv` | `vmgp_wheat1.Y` through `vmgp_wheat4.Y` | `Env1`, `Env2`, `Env3`, `Env4` |
-
-### Wheat2000
-
-`2000gene.pkl` must contain a numeric samples-by-SNPs matrix, stored as a pandas object or array. All columns are used as SNP features.
-
-| Trait key | Phenotype filename |
+| File in `CV2_LOEO/` | Purpose |
 | --- | --- |
-| `tkw` | `2000_1_phe_tkw.txt` |
-| `testw` | `2000_2_phe_testw.txt` |
-| `length` | `2000_3_phe_length.txt` |
-| `width` | `2000_4_phe_width.txt` |
-| `hard` | `2000_5_phe_Hard.txt` |
-| `Prot` | `2000_6_phe_Prot.txt` |
+| [PerfVAE_Wheat599_SchemeA_CV2_LOEO.py](CV2_LOEO/PerfVAE_Wheat599_SchemeA_CV2_LOEO.py) | Scheme A; runs CV2 and LOEO by default. |
+| [PerfVAE_Wheat599_SchemeB_CV2_LOEO.py](CV2_LOEO/PerfVAE_Wheat599_SchemeB_CV2_LOEO.py) | Scheme B; runs CV2 and LOEO by default. |
+| [PerfVAE_Wheat599_SchemeB_LOEO.py](CV2_LOEO/PerfVAE_Wheat599_SchemeB_LOEO.py) | Separate LOEO configuration of Scheme B. |
+| [Wheat599_SchemeC_CV2.py](CV2_LOEO/Wheat599_SchemeC_CV2.py) | Phenotype-context-only CV2 baseline. |
+| [Wheat599_SchemeC_LOEO.py](CV2_LOEO/Wheat599_SchemeC_LOEO.py) | Phenotype-context-only LOEO baseline. |
+| [Wheat599_MT_GBLUP_CV2.py](CV2_LOEO/Wheat599_MT_GBLUP_CV2.py) | Multi-trait GBLUP with unstructured genetic and residual covariance. |
+| [Wheat599_MT_GBLUP_FA2_UN_CV2.py](CV2_LOEO/Wheat599_MT_GBLUP_FA2_UN_CV2.py) | Multi-trait GBLUP with rank-2 factor-analytic genetic covariance and unstructured residual covariance. |
+| [Wheat599_GxE_GBLUP_CV2.py](CV2_LOEO/Wheat599_GxE_GBLUP_CV2.py) | Shared genomic main effect plus environment-specific genomic deviations. |
 
-Each phenotype row supplies a numeric value in its first whitespace-separated field. Nonnumeric header lines are skipped; blank rows raise an error. Genotype and phenotype rows must already be in matching sample order, and their sample counts must agree. This reader does not match sample IDs.
+## Environment setup
+
+The accompanying protocol records Python 3.12, PyTorch 2.5.1 with CUDA 12.4, and `performer-pytorch` 1.1.4; it also records PyTorch 2.6.0 for the Maize1404 experiments. See [P0_protocol.md](P0_protocol.md) for the recorded software settings.
+
+Create a Python environment and install a PyTorch build appropriate for your platform using the [PyTorch installation instructions](https://pytorch.org/get-started/locally/). Then install the remaining Python dependencies:
+
+```bash
+python -m pip install performer-pytorch==1.1.4 numpy pandas scipy scikit-learn tqdm matplotlib joblib threadpoolctl
+```
+
+Additional dependencies for PLINK data loading, XGBoost, and t-SNE plotting:
+
+```bash
+python -m pip install pandas-plink xgboost seaborn
+```
+
+The maize preparation pipeline also requires the [PLINK 1.9 executable](https://www.cog-genomics.org/plink/1.9/), available through `PATH` or the `--plink` argument. Neural scripts generally default to CUDA; CPU support depends on the individual script. Several implementations keep complete folds on the GPU, so memory requirements depend on marker count and model configuration.
+
+## Data preparation
+
+Input datasets, pretrained checkpoints, and generated results are supplied separately. Create a local `data/` directory or set the corresponding data-path argument/configuration before running an experiment.
+
+| Workflow | Required input files | Alignment |
+| --- | --- | --- |
+| Wheat2000 nested CV | `2000gene.pkl`; `2000_1_phe_tkw.txt`; `2000_2_phe_testw.txt`; `2000_3_phe_length.txt`; `2000_4_phe_width.txt`; `2000_5_phe_Hard.txt` or `2000_5_phe_hardness.txt`; `2000_6_phe_Prot.txt` | Genotype and phenotype row order must match. The manifest builder expects 2,000 samples and 33,709 SNPs. |
+| Rice seven-trait script | `maf_0.05_ld_filtered_genotypes.txt`; `rice299_GL.csv`; `rice299_GW.csv`; `rice299_LA.csv`; `rice299_PH.csv`; `rice299_PnN.csv`; `rice299_YLD.csv`; `rice299_YPP.csv` | Sample IDs in the first column are used to join genotype and phenotype records. The aligned sample count is determined from the input files. |
+| Wheat599 CV2/LOEO | `vmgp_wheat599_X.pkl.csv`; `vmgp_wheat1.Y`; `vmgp_wheat2.Y`; `vmgp_wheat3.Y`; `vmgp_wheat4.Y` | The genotype CSV has a saved sample/index column followed by SNP columns. Phenotype row order must match genotype row order; preserve missing phenotype positions. |
+| Maize80K preparation | An input PLINK prefix with `.bed`, `.bim`, and `.fam` files | Marker chromosomes and physical positions are read from the PLINK files. Training and attention-comparison scripts additionally require a phenotype table with sample identifiers. |
+
+The Rice seven-trait script uses the LD-filtered genotype file listed above. The general loader in `PerfVAE.py` instead expects `rice_geno2.txt` for its Rice tasks. Likewise, its general Maize loader selects markers by variant index, whereas `prepare_maize80k.py` performs QC, LD pruning, and physical-position sampling. Select the loader associated with the intended experiment.
+
+For scripts inside `CV2_LOEO/`, the default data directory is `CV2_LOEO/data/`. To share a repository-root `data/` directory, update each script's `CONFIG["data_dir"]` to that location.
+
+## Run the Wheat2000 benchmark
+
+Run the following commands from the repository root.
+
+### 1. Check the workflow with a short run
+
+This example runs one trait, one candidate, one outer fold, and at most three epochs. All six phenotype files are still required because the manifest builder always creates or validates the complete six-trait manifest.
+
+```bash
+python PerfVAE_mainfest.py \
+  --data-dir ./data \
+  --perfvae-source ./PerfVAE.py \
+  --manifest-root ./results/wheat2000_seed42/manifest \
+  --out-root ./results/perfvae_smoke \
+  --traits TKW --n-trials 1 --max-outer-folds 1 \
+  --max-epochs 3 --patience 2 --device cuda
+```
+
+The shortened run checks the workflow and does not produce a complete benchmark result.
+
+### 2. Run PerfVAE with the full search
+
+```bash
+python PerfVAE_mainfest.py \
+  --data-dir ./data \
+  --perfvae-source ./PerfVAE.py \
+  --manifest-root ./results/wheat2000_seed42/manifest \
+  --out-root ./results/perfvae_wheat2000 \
+  --device cuda
+```
+
+The included Wheat2000 configuration uses:
+
+- Six independent traits: `TKW`, `TESTW`, `LENGTH`, `WIDTH`, `HARD`, and `PROT`.
+- Ten outer folds and three inner folds, with split seed 42.
+- Five predeclared candidates varying maximum learning rate, dropout, and weight decay.
+- Inner-validation RMSE selection in original phenotype units, with maximum 150 epochs and early-stopping patience 20.
+- Outer refitting for the median best epoch of the selected candidate's three inner fits, followed by held-out test evaluation.
+- Training-partition-only genotype imputation, genotype scaling, and phenotype standardization.
+
+For this PerfVAE workflow, the loss weights for prediction, reconstruction, and KL divergence are `(1.5, 1.0, 0.01)`.
+
+### 3. Run the Wheat2000 baselines
+
+Reuse the exact same manifest for the corresponding dataset and seed. For the four neural baselines:
+
+```bash
+for model in Performer DNNGP DeepGS Cropformer; do
+  python "${model}.py" \
+    --manifest-root ./results/wheat2000_seed42/manifest \
+    --out-root "./results/${model}_wheat2000" \
+    --device cuda
+done
+```
+
+For Python Ridge and LinearSVR:
+
+```bash
+python Python_rrBLUP.py \
+  --manifest-root ./results/wheat2000_seed42/manifest \
+  --out-root ./results/ridge_wheat2000 --n-trials 20
+
+python SVR.py \
+  --manifest-root ./results/wheat2000_seed42/manifest \
+  --out-root ./results/svr_wheat2000 --n-trials 6
+```
+
+`XGBoost.py` in this repository targets Maize1404. It requires a separately prepared Maize1404 manifest matching its expected schema, including traits `PH`, `DTA`, `KWPE`, and `KNPR`. The supplied `PerfVAE_mainfest.py` builds Wheat2000 manifests.
+
+## Other experiments
+
+### Standalone PerfVAE
+
+Edit the `CONFIG` dictionary near the top of `PerfVAE.py`, then run:
+
+```bash
+python PerfVAE.py
+```
+
+The current default is Wheat2000/TKW with `adaptive_pos`, chunk size 256, ten folds, and 150 epochs per fold. It evaluates the final epoch and uses no inner validation split or early stopping. Configuration is read from the dictionary rather than command-line arguments.
 
 ### Rice
 
-This subsection describes the Rice reader in `PerfVAE.py`. For the new LD-filtered Rice data and seven-trait experiment, use `PerfVAE_Rice_AllTraits_C256_adaptive_pos_metrics.py` as described under [Additional scripts](#additional-scripts).
-
-The genotype and phenotype tables must both contain a unique `Entry` column. Each phenotype file must also contain its corresponding trait column. Samples are inner-joined by `Entry`, and rows with missing or nonnumeric values for the selected phenotype are removed.
-
-All genotype columns except `Entry` are used. Nonnumeric genotype entries are converted to missing values; numeric `-1` values are retained as genotype values by this reader.
-
-For example, `rice299_YLD.csv` must contain `Entry` and `YLD` columns. The `299` in the filename is a naming convention, rather than a hard-coded sample limit.
-
-### Maize1404
-
-The reader requires a SNP-major PLINK BED file and matching BIM/FAM files. `trait.txt` must be tab-separated and include the sample-ID column `<Trait>` and the requested trait column. Phenotypes are matched to PLINK sample IDs; rows with missing selected phenotypes are removed. Genotype values encoded as `-1` are converted to missing values.
-
-By default, at most 80,000 markers are retained using evenly spaced **variant indices**. This selection does not use physical base-pair distances, LD pruning, or phenotype associations.
-
-### Wheat599
-
-The genotype CSV is read with `header=None`; its first column is discarded as a saved row index. Remaining columns must contain numeric SNP values.
-
-Each phenotype file is read with `pandas.read_csv` using its default header handling, and the first parsed column is used as the phenotype. The parsed genotype and phenotype row counts must match, and sample order must already agree. Rows with nonfinite phenotype values are removed. This reader does not match sample IDs.
-
-## Run
-
-Edit `CONFIG` in `PerfVAE.py`, then run:
+Validate the seven-trait data inputs before training:
 
 ```bash
-python -u PerfVAE.py
+python PerfVAE_Rice_AllTraits_C256_adaptive_pos_metrics.py \
+  --data-dir ./data --check-data-only
+
+python PerfVAE_Rice_AllTraits_C256_adaptive_pos_metrics.py \
+  --data-dir ./data --out-dir ./results/rice_adaptive_pos --device cuda
 ```
 
-For background execution on a Linux server using physical GPU 0:
+This script uses fixed-epoch ten-fold CV and its own loss configuration. Its default prediction/reconstruction/KL weights are `(1.5, 1.0, 0.8)`.
 
-```bash
-CUDA_VISIBLE_DEVICES=0 PYTHONUNBUFFERED=1 nohup python -u PerfVAE.py > gpu0.log 2>&1 &
-```
+### Maize80K preparation and attention comparison
 
-The script reads settings from `CONFIG` and does not parse command-line options.
-
-### Default configuration
-
-| Setting | Default |
-| --- | --- |
-| `datasets` / `traits` | `["Wheat2000"]` / `["tkw"]` |
-| `all_traits` | `False` |
-| `design` | `"ablation"` |
-| `chunk_sizes` / `ablation_c` | `[256]` / `256` |
-| `variants` | `None` — use all variants selected by the design |
-| `folds` / `max_epochs` | `10` / `150` |
-| `batch_size` / `seed` | `64` / `42` |
-| `dropout` / `weight_decay` | `0.4` / `1e-5` |
-| `lr` / `max_lr` | `1e-5` / `5e-4` |
-| `latent_dim` / `performer_dim` | `128` / `256` |
-| `weight_hidden` / `weight_temperature` | `64` / `1.0` |
-| `device` | `"cuda"` |
-| `resume` | `True` |
-| `export_chunk_weights` | `True` |
-| `keep_checkpoints` | `False` |
-| `no_progress` / `epoch_log_interval` | `True` / `10` |
-| `no_plot` | `False` |
-
-Optimization uses AdamW, gradient clipping with maximum norm 1, and a per-batch `OneCycleLR` scheduler. `lr` is passed to AdamW; `OneCycleLR` subsequently controls the learning rate using `max_lr` and its own default scheduling parameters.
-
-`performer_dim` controls the encoder output projection and decoder latent projection. The internal Performer dimension equals the chunk size, so changing chunk size also changes parameter counts and model capacity.
-
-### Select datasets and traits
-
-For Rice yield, change these entries in `CONFIG`:
-
-```python
-"datasets": ["Rice"],
-"traits": ["YLD"],
-"all_traits": False,
-```
-
-To discover all supported traits for all four datasets:
-
-```python
-"datasets": ["Wheat2000", "Rice", "Maize1404", "Wheat599"],
-"traits": None,
-"all_traits": True,
-```
-
-Clear `traits` when using `all_traits=True`; otherwise, the trait filter still restricts the selected tasks. Missing tasks are reported and skipped, while execution stops if no complete task is found. Dataset and trait selection is case-insensitive, but table column names must match those expected by the readers.
-
-### Experiment designs
-
-| `design` | Configurations generated before applying `variants` |
-| --- | --- |
-| `ablation` | All four variants at `ablation_c` |
-| `sensitivity` | `original` and `adaptive_pos` at every listed chunk size |
-| `efficient` | `original` and `adaptive_pos` at every listed chunk size, plus `adaptive` and `positional` at `ablation_c` |
-| `full` | All four variants at every listed chunk size |
-
-For example, a chunk-size sensitivity experiment can use:
-
-```python
-"design": "sensitivity",
-"chunk_sizes": [32, 64, 128, 256, 512],
-"variants": None,
-```
-
-Chunk sizes must be unique multiples of 4 and at least 4. For `ablation` and `efficient`, `ablation_c` must appear in `chunk_sizes`. `variants` can optionally restrict the generated configurations, for example `["original", "adaptive_pos"]`.
-
-Use a separate `out_dir` when changing experiments whose existing results should be preserved.
-
-## Cross-validation and preprocessing
-
-- The script uses shuffled `KFold` with `random_state=42` by default. All variants and chunk sizes for a task use the same fold partitions.
-- Under the default 10-fold protocol, approximately 90% of samples train each model and 10% form its held-out test fold.
-- SNP missing values are imputed using training-fold column modes. A genotype `MinMaxScaler` with range `(-1, 1)` and a phenotype `StandardScaler` are also fitted on the training fold, then applied to both partitions.
-- Each fold trains for all 150 epochs by default, with no inner validation split or early stopping. Training and test metrics are computed after the last epoch.
-- Python, NumPy, and PyTorch seeds are set. A fold uses `seed + fold_number`; the same fold seed is reused across variants and chunk sizes. cuDNN deterministic mode is enabled and benchmarking is disabled.
-- If the last training batch would contain one sample, one shuffled sample is omitted for that epoch to meet the model's batch-normalization requirement.
-
-All preprocessed training and test tensors for a fold are placed on the selected device. The default requires CUDA. Set `device` to `"auto"` for automatic CUDA/CPU selection, or `"cpu"` for CPU execution.
-
-The full-SNP shortcut contains `D × 4096` weights in its first layer, where `D` is the SNP count. Reducing chunk size does not reduce this layer's memory requirement.
-
-## Metrics and outputs
-
-The script reports test **Pearson correlation** and **coefficient of determination**:
-
-$$
-R^2 = 1 - \frac{\sum_i (\hat{y}_i-y_i)^2}{\sum_i(y_i-\bar{y})^2}.
-$$
-
-`R2` is computed from prediction residuals and is not the square of Pearson correlation. Metrics use standardized phenotype values; Pearson and this $R^2$ are unchanged by a common inverse standardization. `Test_Loss` is the composite training objective, rather than phenotype MSE alone.
-
-Outputs are written relative to `CONFIG["out_dir"]`:
-
-| Relative path | Contents |
-| --- | --- |
-| `<Dataset>_<Trait>/settings.json` | Task metadata, selected configurations, input paths, sample/SNP counts, and configuration signature |
-| `<Dataset>_<Trait>/fold_results.csv` | Fold-level test/train metrics, losses, chunk diagnostics, parameter counts, timing, and peak allocated GPU memory |
-| `<Dataset>_<Trait>/summary.csv` | Per-variant and chunk-size summaries, including fold means and sample standard deviations |
-| `<Dataset>_<Trait>/chunk_importance/<variant>_C<C>_Fold<k>.csv` | Mean chunk weights over held-out samples, when adaptive weighting and weight export are enabled |
-| `<Dataset>_<Trait>/checkpoints/<variant>_C<C>_Fold<k>_FinalEpoch.pth` | Final-epoch model `state_dict`, only when `keep_checkpoints=True` |
-| `<Dataset>_<Trait>/Pearson_by_chunk_size.png` | Pearson comparison across chunk sizes |
-| `<Dataset>_<Trait>/C<ablation_c>_Component_Ablation.png` | Component comparison at `ablation_c`, when results exist at that size |
-| `all_tasks_summary.csv` | Combined summaries from the tasks selected in the current invocation |
-| `All_Datasets_Pearson_by_chunk_size.png` | Combined plot for `original` and `adaptive_pos` |
-
-Figures require Matplotlib and `no_plot=False`. Fold CSVs and task summaries are updated after each completed fold. Check `Completed_Folds` before interpreting a summary as a complete cross-validation result.
-
-### Chunk-weight diagnostics
-
-Adaptive variants report the mean within-sample chunk-weight standard deviation and normalized entropy over held-out samples. Exported chunk tables contain:
-
-- `Chunk_Index_1Based`
-- `SNP_Start_1Based`
-- `SNP_End_1Based`
-- `Mean_Weight`
-
-SNP ranges refer to input column positions, rather than chromosome/base-pair coordinates. These weights describe the learned weighting mechanism; they do not establish causal SNP effects.
-
-### Resume behavior
-
-With `resume=True`, the script checks the existing fold CSV's configuration signature and skips completed `(variant, chunk size, fold)` entries. A signature mismatch raises an error.
-
-An interrupted fold restarts from the beginning. Optional checkpoint files contain model weights only; the script does not save optimizer/scheduler states, fitted preprocessors, or per-sample predictions, and does not implement checkpoint-based inference or epoch-level training recovery.
-
-## Additional scripts
-
-Run these scripts from the repository root. Their settings and output directories are independent of `PerfVAE.py`; in particular, the main script's loss coefficients, final-epoch evaluation, and resume behavior do not apply to every script below.
-
-### Rice: seven-trait prediction
-
-`PerfVAE_Rice_AllTraits_C256_adaptive_pos_metrics.py` reads `maf_0.05_ld_filtered_genotypes.txt` and phenotype files named `rice299_{trait}.csv` for **TILLER, FL, LDG, PH, MAT, YLD, and Kg_ha** under `data/`. Both genotype and phenotype tables must have unique sample IDs in the **first column**. Samples are joined by ID, rather than row order; `-1` genotype values are treated as missing by default.
-
-The default experiment uses only `adaptive_pos` at **C=256**, with **10 folds and 150 epochs per fold**, and evaluates the final-epoch model. Its defaults differ from the main script: batch size **48**, `lr=max_lr=1e-4`, weight decay **0**, and prediction/reconstruction/KL weights **1.5/1.0/0.8**. Edit its own `CONFIG` for experiment settings.
-
-```bash
-python -u PerfVAE_Rice_AllTraits_C256_adaptive_pos_metrics.py --check-data-only
-python -u PerfVAE_Rice_AllTraits_C256_adaptive_pos_metrics.py
-```
-
-Optional CLI overrides are `--data-dir`, `--out-dir`, and `--device`. Results default to `ASCM_results_Rice_AllTraits_C256_adaptive_pos_FIXED150/`, including per-trait `fold_results.csv`, `summary.csv`, `oof_predictions.csv`, `oof_metrics.csv`, and `split_manifest.csv`. Additional metrics include RMSE, MAE, bias, Spearman correlation, and selection accuracy; prediction metrics use the original phenotype scale.
-
-### Maize: QC/LD/physical-position 80,000-SNP workflow
-
-First prepare the PLINK input, then train on the exported panel:
+Prepare an 80,000-marker panel from the raw PLINK files:
 
 ```bash
 python prepare_maize80k.py \
-  --bfile data/cubic_1404_hmp2plink_maf0.02 \
-  --out-dir data/maize80k_qc_ld \
+  --bfile ./data/cubic_1404_hmp2plink_maf0.02 \
+  --out-dir ./data/maize80k_qc_ld_v2 \
   --plink plink
-
-python -u perfVAE_maize80k.py \
-  --bfile data/maize80k_qc_ld/maize80k_qc_ld_physical \
-  --trait-file data/trait.txt \
-  --out-dir Maize80k_results \
-  --traits PH KNPE KWPE DTA
 ```
 
-`--bfile` is a prefix without `.bed`, `.bim`, or `.fam`; all three files must exist. The phenotype table must contain unique sample IDs matching PLINK IIDs and the requested trait columns.
+The output prefix is `maize80k_qc_ld_physical`. The default filters are MAF 0.05, SNP/sample missingness 0.20, and LD pruning with a 50 kb window, step 5, and r-squared threshold 0.8.
 
-Preparation defaults are **MAF ≥ 0.05**, SNP/sample missingness **≤ 0.20**, and LD pruning with a **50 kb** window, **5-SNP** step, and **r² threshold 0.8**, followed by deterministic physical-position sampling to 80,000 SNPs. This is a separate selection workflow from the variant-index subsampling in `PerfVAE.py`.
-
-Training runs a separate **10-fold CV** for each trait. Within each outer training fold, **85%/15%** is split for training/validation. Defaults are at most **150 epochs**, early-stopping patience **50**, and evaluation of the model with the lowest validation loss. Settings are supplied through CLI options. Outputs include `experiment_config.json` and per-trait `fold_results.csv`, `summary.json`, and `fold_<k>_predictions.csv`.
-
-### Wheat2000: effect recovery and post-hoc hard negatives
-
-`PerfVAE_Wheat2000__Additive_Epistatic_EffectRecovery.py` uses `data/2000gene.pkl` to simulate phenotypes with known additive and epistatic effects, then compares held-out model perturbation estimates with that simulated truth. Observed phenotype files are not required. The default uses the original model configuration with latent dimension **128**, **1,024 selected SNPs**, and the **additive** and **epistatic** scenarios.
-
-Edit `CONFIG`, then run:
+Set `CONFIG["bfile"]`, `CONFIG["trait_file"]`, and the output directory in the attention-comparison script, then run:
 
 ```bash
-python -u PerfVAE_Wheat2000__Additive_Epistatic_EffectRecovery.py
+python Attention_Comparison_Maize80K_KNPR_KWPE.py
 ```
 
-The script defines a 10-fold split but runs. For all ten folds, set `folds_to_run` to `list(range(1,11))`. Keep `save_checkpoints=True` for the subsequent post-hoc analysis. Results default to `Wheat2000_FullPerfVAE_Additive_Epistatic_EffectRecovery_128D/`, including fold summaries, simulated phenotypes, SNP manifests, effect tables, and saved models.
+This comparison replaces attention in both the encoder and decoder. Its defaults are traits `KNPR`/`KWPE`, chunk sizes 32/64/128/256, seed 44, and fixed 150-epoch ten-fold CV. Trait labels must match the phenotype table; other maize scripts use `KNPE` in their defaults.
 
-`PerfVAE_Wheat2000_Epistatic_HardNeg_PostHoc.py` loads those saved epistatic models without retraining. Before running, update its `CONFIG["original_script"]` to the actual uploaded effect-recovery filename:
+### Wheat599 CV2 and LOEO
 
-```python
-"original_script": str(SCRIPT_DIR / "PerfVAE_Wheat2000__Additive_Epistatic_EffectRecovery.py"),
-```
-
-Its default still points to the older name `PerfVAE_Wheat2000_Full128D_Additive_Epistatic_EffectRecovery_GPU.py`. Also match `original_results_dir`, `data_dir`, and `folds_to_run` to the completed source experiment: use `[1,2]` if only the default pilot folds exist, or complete all ten source folds before using the post-hoc default of ten folds.
+Set the data and output paths in each script's `CONFIG` dictionary. Run the selected workflow, for example:
 
 ```bash
-python -u PerfVAE_Wheat2000_Epistatic_HardNeg_PostHoc.py
+python CV2_LOEO/PerfVAE_Wheat599_SchemeA_CV2_LOEO.py
+python CV2_LOEO/PerfVAE_Wheat599_SchemeB_CV2_LOEO.py
+python CV2_LOEO/Wheat599_SchemeC_CV2.py
+python CV2_LOEO/Wheat599_SchemeC_LOEO.py
 ```
 
-Keep the source results directory intact, including checkpoints, provenance, SNP manifests, simulated phenotypes, fold assignments, and interaction-effect tables. Post-hoc outputs default to `Wheat2000_Epistatic_HardNegative_PostHoc_128D/`, including `fold_metrics.csv`, `summary_mean_sd.csv`, and `all_pairs_foldwise.csv`.
+The default CV2 setup uses three repeats of ten-fold observed-cell masking. LOEO holds out one environment and uses a fixed 539/60 train/test genotype split, with three repeat seeds. Schemes A, B, and C use different input information, as described above.
+
+The GBLUP scripts expose optional `--reference-oof` and `--reference-manifest` arguments for checking matched prediction keys and splits. The FA2-UN script defaults to reference files from `Wheat599_MT_GBLUP_CV2.py`; run that baseline first or supply the intended references.
+
+### Supplementary analyses
+
+The effect-recovery and post-hoc scripts use `CONFIG` dictionaries. Run effect recovery first, then point the post-hoc script to the matching source file, results directory, and saved checkpoints. The current effect-recovery configuration runs folds 1 and 2; the post-hoc configuration requests folds 1–10. Set matching fold ranges for the intended analysis.
+
+The chunk-size plotting script accepts an existing summary CSV:
+
+```bash
+python PerfVAE_Plot_ChunkSize_ABCD_Pearson_and_Time.py \
+  --input ./Table_X_ChunkSize_Original_40_Config_FINAL.csv \
+  --outdir ./results/chunk_size_figures
+```
+
+This CSV is supplied separately. The script expects `original`-variant results and writes combined and individual panels in PNG, PDF, and SVG formats.
+
+## Outputs and configuration notes
+
+The Wheat2000 PerfVAE benchmark saves candidate configurations, inner-fold results, selected parameters, per-fold test predictions, fold metrics, and software/protocol metadata under `--out-root`. A complete ten-fold run also produces per-trait out-of-fold predictions and summary statistics under `PerfVAE/Wheat2000/<TRAIT>/`.
+
+Other scripts use their own output directories and file schemas. Checkpoint saving is script-specific; several fixed-epoch scripts disable it by default. Keep each experiment configuration in its own output directory, and retain its manifest and metadata alongside the results.
